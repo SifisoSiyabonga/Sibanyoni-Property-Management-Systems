@@ -421,11 +421,12 @@ app.put(
 // =====================================================
 
 app.get('/*splat', (req, res) => {
-    const requestedFile = req.params.splat || 'index.html';
+    // Defaults to login.html if no specific file is requested in the URL
+    const requestedFile = req.params.splat || 'login.html';
 
     res.sendFile(path.join(__dirname, 'public', requestedFile), (err) => {
         if (err) {
-            res.sendFile(path.join(__dirname, 'public', 'index.html'));
+            res.sendFile(path.join(__dirname, 'public', 'login.html'));
         }
     });
 });
