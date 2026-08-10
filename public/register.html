@@ -3,21 +3,19 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login - Sibanyoni Rentals</title>
+    <title>Register - Sibanyoni Rentals</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
         body { background-color: #f4f6f9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
-        .card { background: white; padding: 2.5rem 2rem; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); width: 100%; max-width: 420px; }
-        h2 { text-align: center; color: #222; font-size: 1.6rem; margin-bottom: 0.5rem; font-weight: bold; }
-        p.subtitle { text-align: center; color: #666; font-size: 0.85rem; margin-bottom: 1.8rem; line-height: 1.4; }
-        .form-group { margin-bottom: 1.2rem; }
-        label { display: block; margin-bottom: 0.5rem; font-weight: bold; font-size: 0.9rem; color: #222; }
-        input { width: 100%; padding: 0.75rem; border: 1px solid #ccc; border-radius: 4px; font-size: 0.95rem; color: #555; outline: none; }
-        input::placeholder { color: #999; }
-        button { width: 100%; padding: 0.75rem; background-color: #0056b3; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 1rem; margin-top: 0.5rem; font-weight: bold; }
+        .card { background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); width: 100%; max-width: 420px; }
+        h2 { text-align: center; color: #333; margin-bottom: 0.5rem; }
+        p.subtitle { text-align: center; color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; line-height: 1.4; }
+        .form-group { margin-bottom: 1rem; }
+        label { display: block; margin-bottom: 0.5rem; font-weight: bold; font-size: 0.9rem; color: #444; }
+        input, select { width: 100%; padding: 0.75rem; border: 1px solid #ccc; border-radius: 4px; font-size: 0.95rem; }
+        button { width: 100%; padding: 0.75rem; background-color: #0056b3; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 1rem; margin-top: 1rem; font-weight: bold; }
         button:hover { background-color: #004085; }
-        .link { text-align: center; margin-top: 1.2rem; font-size: 0.9rem; }
-        .link a { color: #512da8; text-decoration: underline; }
+        .link { text-align: center; margin-top: 1rem; font-size: 0.9rem; }
         .alert-message { padding: 0.75rem; border-radius: 4px; margin-bottom: 1rem; font-size: 0.85rem; display: none; text-align: center; }
         .alert-error { color: #721c24; background-color: #f8d7da; border: 1px solid #f5c6cb; }
         .alert-success { color: #155724; background-color: #d4edda; border: 1px solid #c3e6cb; }
@@ -31,7 +29,12 @@
         
         <div id="status-alert" class="alert-message"></div>
 
-        <form id="login-form">
+        <form id="register-form">
+            <div class="form-group">
+                <label for="name">Full Name</label>
+                <input type="text" id="name" placeholder="Enter your full name" required>
+            </div>
+
             <div class="form-group">
                 <label for="email">Email Address</label>
                 <input type="email" id="email" placeholder="Enter your email" required>
@@ -39,79 +42,90 @@
 
             <div class="form-group">
                 <label for="password">Password</label>
-                <input type="password" id="password" placeholder="Enter your password" required>
+                <input type="password" id="password" placeholder="Create a password" required>
             </div>
 
-            <button type="submit">Login</button>
+            <div class="form-group">
+                <label for="role">Account Type</label>
+                <select id="role" required>
+                    <option value="tenant">Tenant</option>
+                    <option value="technician">Technician</option>
+                    <option value="admin">Admin</option>
+                </select>
+            </div>
+
+            <div class="form-group" id="secret-code-group" style="display: none;">
+                <label for="secretCode">Secret Authorization Code</label>
+                <input type="password" id="secretCode" placeholder="Enter 5-digit security code">
+            </div>
+
+            <button type="submit">Register</button>
         </form>
         
         <div class="link">
-            <a href="register.html">Don't have an account? Register here</a>
+            <a href="login.html">Already have an account? 🔐 Sign in</a>
         </div>
     </div>
 
     <script>
-        document.getElementById('login-form').addEventListener('submit', async (e) => {
+        const roleSelect = document.getElementById('role');
+        const secretCodeGroup = document.getElementById('secret-code-group');
+        const secretCodeInput = document.getElementById('secretCode');
+
+        roleSelect.addEventListener('change', () => {
+            const selectedRole = roleSelect.value.toLowerCase();
+            if (selectedRole === 'admin' || selectedRole === 'technician') {
+                secretCodeGroup.style.display = 'block';
+                secretCodeInput.required = true;
+            } else {
+                secretCodeGroup.style.display = 'none';
+                secretCodeInput.required = false;
+                secretCodeInput.value = '';
+            }
+        });
+
+        document.getElementById('register-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             
             const alertDiv = document.getElementById('status-alert');
             alertDiv.style.display = 'none';
             alertDiv.className = 'alert-message';
 
+            const name = document.getElementById('name').value.trim();
             const email = document.getElementById('email').value.trim();
             const password = document.getElementById('password').value;
+            const role = document.getElementById('role').value;
+            const secretCode = secretCodeInput.value.trim();
+
+            const payload = { name, email, password, role };
+            if (role === 'admin' || role === 'technician') {
+                payload.secretCode = secretCode;
+            }
 
             try {
-                const response = await fetch('/api/auth/login', {
+                const response = await fetch('/api/auth/register', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ email, password })
+                    body: JSON.stringify(payload)
                 });
 
                 const data = await response.json();
 
                 if (response.ok) {
-                    alertDiv.textContent = 'Login successful! Redirecting...';
+                    alertDiv.textContent = 'Registration successful! Redirecting to login...';
                     alertDiv.classList.add('alert-success');
                     alertDiv.style.display = 'block';
 
-                    const user = data.user || {};
-
-                    localStorage.setItem('user', JSON.stringify(user));
-                    localStorage.setItem('currentUser', JSON.stringify(user));
-
-                    const rawId = user._id || user.id || '';
-                    const rawName = user.name || user.username || user.fullName || email.split('@')[0];
-                    const rawRole = user.role || '';
-
-                    localStorage.setItem('userId', rawId);
-                    localStorage.setItem('userName', rawName);
-                    localStorage.setItem('userRole', rawRole);
-
-                    if (data.token) {
-                        localStorage.setItem('token', data.token);
-                    }
-
-                    const role = rawRole.toLowerCase();
-
                     setTimeout(() => {
-                        if (role === 'admin') {
-                            window.location.replace('admin-dashboard.html');
-                        } else if (role === 'technician') {
-                            window.location.replace('technician-dashboard.html');
-                        } else {
-                            window.location.replace('tenant-dashboard.html');
-                        }
-                    }, 800);
+                        window.location.href = 'index.html';
+                    }, 1200);
                 } else {
-                    alertDiv.textContent = data.message || 'Login failed';
+                    alertDiv.textContent = data.message || 'Registration failed';
                     alertDiv.classList.add('alert-error');
                     alertDiv.style.display = 'block';
                 }
             } catch (err) {
-                console.
-                
-                error(err);
+                console.error(err);
                 alertDiv.textContent = 'Server connection failed.';
                 alertDiv.classList.add('alert-error');
                 alertDiv.style.display = 'block';
