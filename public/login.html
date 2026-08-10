@@ -75,11 +75,9 @@
 
                     const user = data.user || {};
 
-                    // Save standard JSON objects
                     localStorage.setItem('user', JSON.stringify(user));
                     localStorage.setItem('currentUser', JSON.stringify(user));
 
-                    // Explicitly save essential individual user fields for dashboard filtering
                     const rawId = user._id || user.id || '';
                     const rawName = user.name || user.username || user.fullName || email.split('@')[0];
                     const rawRole = user.role || '';
