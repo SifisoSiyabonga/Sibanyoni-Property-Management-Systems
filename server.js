@@ -39,11 +39,18 @@ mongoose
 // REGISTER
 app.post('/api/auth/register', async (req, res) => {
     try {
-        const { name, email, password, role, specialty, secretCode } = req.body;
+        const { name, email, password, role, specialty, secretCode, agreedToTerms } = req.body;
 
         if (!name || !email || !password || !role) {
             return res.status(400).json({
                 message: 'Please provide all required fields.'
+            });
+        }
+
+        // Validate Terms and Conditions Acceptance
+        if (!agreedToTerms) {
+            return res.status(400).json({
+                message: 'You must accept the Terms and Conditions to register.'
             });
         }
 
@@ -85,7 +92,8 @@ app.post('/api/auth/register', async (req, res) => {
             email: normalizedEmail,
             password: hashedPassword,
             role,
-            specialty: role === 'technician' ? specialty : undefined
+            specialty: role === 'technician' ? specialty : undefined,
+            agreedToTerms: Boolean(agreedToTerms)
         });
 
         await newUser.save();
