@@ -79,6 +79,7 @@ async function loadUserTickets() {
 }
 */
 // Define live backend server URL
+// Code for Render Live link
 const API_BASE_URL = 'https://sibanyoni-property-management-systems.onrender.com';
 
 // Load maintenance tickets on page ready
