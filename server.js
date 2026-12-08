@@ -4,11 +4,14 @@ const express = require('express');
 const mongoose = require('mongoose');
 const path = require('path');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const { sendPasswordResetEmail, mailMode } = require('./mailer');
 
 const User = require('./models/User');
 const Maintenance = require('./models/Maintenance');
 
 const app = express();
+app.set('trust proxy', 1); // Render sits in front of the app; use the visitor's real address
 
 // =====================================================
 // MIDDLEWARE
@@ -159,6 +162,122 @@ app.post('/api/auth/login', async (req, res) => {
         res.status(500).json({
             message: 'Server error: ' + err.message
         });
+    }
+});
+
+// =====================================================
+// FORGOT PASSWORD
+// =====================================================
+
+const RESET_LINK_MINUTES = 60;
+const hashResetCode = (code) => crypto.createHash('sha256').update(code).digest('hex');
+
+// The address put in reset emails. Set APP_URL to fix it; Render provides RENDER_EXTERNAL_URL itself.
+// Falling back to the request's own address is only safe on your own computer.
+function siteAddress(req) {
+    const fixed = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL;
+    if (fixed) return fixed.replace(/\/+$/, '');
+    return `${req.protocol}://${req.get('host')}`;
+}
+
+// Simple limits so the form can't be used to flood someone's inbox.
+const resetRequestLog = new Map(); // key -> [timestamps]
+function tooManyRequests(key, max, windowMs) {
+    const now = Date.now();
+    const recent = (resetRequestLog.get(key) || []).filter((t) => now - t < windowMs);
+    recent.push(now);
+    resetRequestLog.set(key, recent);
+    return recent.length > max;
+}
+
+// STEP 1: email a reset link
+app.post('/api/auth/forgot-password', async (req, res) => {
+    // Same answer whether or not the email has an account, so the form can't reveal who is registered.
+    const genericReply = {
+        message: "If that email is registered, we've sent a reset link. Check your inbox and spam folder."
+    };
+
+    try {
+        const email = String(req.body.email || '').trim().toLowerCase();
+        if (!email) {
+            return res.status(400).json({ message: 'Please enter your email address.' });
+        }
+
+        if (tooManyRequests('ip:' + req.ip, 10, 15 * 60 * 1000) ||
+            tooManyRequests('email:' + email, 3, 15 * 60 * 1000)) {
+            return res.status(429).json({ message: 'Too many reset requests. Please wait 15 minutes and try again.' });
+        }
+
+        const user = await User.findOne({ email });
+        if (!user) {
+            return res.json(genericReply);
+        }
+
+        const code = crypto.randomBytes(32).toString('hex');
+        user.resetPasswordHash = hashResetCode(code); // a new request replaces any older link
+        user.resetPasswordExpires = new Date(Date.now() + RESET_LINK_MINUTES * 60 * 1000);
+        await user.save({ validateBeforeSave: false });
+
+        const link = `${siteAddress(req)}/reset-password.html?token=${code}`;
+
+        try {
+            await sendPasswordResetEmail({ to: user.email, name: user.name, link, minutes: RESET_LINK_MINUTES });
+        } catch (mailErr) {
+            console.error('Password reset email failed:', mailErr.message);
+            return res.status(500).json({ message: "We couldn't send the reset email right now. Please try again later." });
+        }
+
+        res.json(genericReply);
+
+    } catch (err) {
+        console.error('Forgot password error:', err);
+        res.status(500).json({ message: 'Something went wrong. Please try again.' });
+    }
+});
+
+// STEP 2: check a reset link is still valid (used when the reset page opens)
+app.get('/api/auth/reset-password/check', async (req, res) => {
+    try {
+        const code = String(req.query.token || '');
+        const user = code && await User.findOne({
+            resetPasswordHash: hashResetCode(code),
+            resetPasswordExpires: { $gt: new Date() }
+        });
+        res.json({ valid: Boolean(user) });
+    } catch (err) {
+        console.error('Reset link check error:', err);
+        res.status(500).json({ valid: false });
+    }
+});
+
+// STEP 3: save the new password
+app.post('/api/auth/reset-password', async (req, res) => {
+    try {
+        const code = String(req.body.token || '');
+        const password = String(req.body.password || '');
+
+        if (password.length < 6) {
+            return res.status(400).json({ message: 'Your new password must be at least 6 characters.' });
+        }
+
+        const user = code && await User.findOne({
+            resetPasswordHash: hashResetCode(code),
+            resetPasswordExpires: { $gt: new Date() }
+        });
+        if (!user) {
+            return res.status(400).json({ message: 'This reset link has expired or was already used. Please request a new one.' });
+        }
+
+        user.password = await bcrypt.hash(password, await bcrypt.genSalt(10));
+        user.resetPasswordHash = undefined;   // the link only works once
+        user.resetPasswordExpires = undefined;
+        await user.save({ validateBeforeSave: false });
+
+        res.json({ message: 'Password changed! You can now log in with your new password.' });
+
+    } catch (err) {
+        console.error('Reset password error:', err);
+        res.status(500).json({ message: 'Something went wrong. Please try again.' });
     }
 });
 
@@ -447,4 +566,5 @@ const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
+    console.log(`Password reset emails: ${mailMode() === 'test' ? 'TEST MODE (links are printed here, not emailed)' : mailMode()}`);
 });
