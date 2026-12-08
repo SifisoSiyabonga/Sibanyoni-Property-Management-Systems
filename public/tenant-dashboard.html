@@ -509,6 +509,24 @@
             word-break: break-word;
         }
 
+        .technician-update-text + .technician-update-text {
+            border-top: 1px solid #dbeafe;
+            margin-top: 6px;
+            padding-top: 6px;
+        }
+
+        .technician-update-text {
+            white-space: pre-wrap;
+        }
+
+        .technician-update-meta {
+            display: block;
+            white-space: normal;
+            color: #6b7280;
+            font-size: 0.72rem;
+            margin-top: 2px;
+        }
+
         .no-update {
             color: #9ca3af;
 
@@ -568,6 +586,10 @@
     <meta name="apple-mobile-web-app-title" content="Sibanyoni">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <script src="/pwa.js" defer></script>
+    <script src="/auth.js" data-roles="tenant,admin"></script>
+    <script src="/live.js"></script>
+    <script src="/chat.js"></script>
+    <script src="/mobile-tables.js" defer></script>
 </head>
 
 
@@ -984,7 +1006,7 @@
                         </th>
 
                         <th>
-                            Technician Update
+                            Messages
                         </th>
 
                         <th>
@@ -1109,15 +1131,7 @@
 
     function logout() {
 
-        localStorage.removeItem('user');
-
-        localStorage.removeItem(
-            'currentUser'
-        );
-
-        window.location.replace(
-            'login.html'
-        );
+        Auth.logout();
 
     }
 
@@ -1151,6 +1165,10 @@
     // ==========================================
     // LOAD TENANT TICKETS
     // ==========================================
+
+    let tenantTickets = [];
+    Chat.setReload(() => loadTickets());
+    Chat.setTicketSource((id) => tenantTickets.find((t) => String(t._id || t.id) === String(id)));
 
     async function loadTickets() {
 
@@ -1328,6 +1346,9 @@
             // DISPLAY TICKETS
             // ======================================
 
+            tenantTickets = userTickets;
+            Chat.beforeRender();
+
             tbody.innerHTML =
                 userTickets.map(ticket => {
 
@@ -1380,68 +1401,8 @@
                     // TECHNICIAN MESSAGE
                     // ==================================
 
-                    const technicianMessage =
-                        ticket.technicianMessage ||
-                        ticket.technicianNote ||
-                        ticket.message ||
-                        '';
-
-
-                    let updateHTML;
-
-
-                    if (
-                        technicianMessage.trim()
-                    ) {
-
-                        updateHTML = `
-
-                            <div
-                                class="technician-update"
-                            >
-
-                                <div
-                                    class="technician-update-title"
-                                >
-
-                                    <i
-                                        class="fa-solid fa-user-gear"
-                                    ></i>
-
-                                    Technician Update
-
-                                </div>
-
-
-                                <div
-                                    class="technician-update-text"
-                                >
-
-                                    ${escapeHTML(
-                                        technicianMessage
-                                    )}
-
-                                </div>
-
-                            </div>
-
-                        `;
-
-                    } else {
-
-                        updateHTML = `
-
-                            <span
-                                class="no-update"
-                            >
-
-                                No update yet
-
-                            </span>
-
-                        `;
-
-                    }
+                    // Chat with the technician and admin
+                    const updateHTML = Chat.block(ticket);
 
 
                     return `
@@ -1586,6 +1547,8 @@
                     `;
 
                 }).join('');
+
+            Chat.afterRender();
 
         } catch (error) {
 
@@ -1819,14 +1782,20 @@
 
 
     // ==========================================
-    // AUTO REFRESH
-    // This allows the tenant to see a new
-    // technician update without refreshing.
+    // LIVE UPDATES
+    // The list reloads the moment a technician
+    // posts an update or the status changes.
+    // A slow check every 2 minutes is kept as a
+    // safety net in case the live connection drops.
     // ==========================================
+
+    if (window.Live) {
+        Live.onTicketsChanged(() => loadTickets());
+    }
 
     setInterval(
         loadTickets,
-        10000
+        120000
     );
 
 </script>

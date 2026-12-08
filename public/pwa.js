@@ -3,9 +3,47 @@
 
 if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js').catch((err) => {
+        navigator.serviceWorker.register('/sw.js').then((reg) => {
+            // Look for a new version when the app is opened again, and every 30 minutes.
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') reg.update().catch(() => {});
+            });
+            setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
+        }).catch((err) => {
             console.warn('Service worker registration failed:', err);
         });
+    });
+
+    // When a new version of the site takes over, load it automatically,
+    // unless the person is halfway through filling in a form.
+    const hadVersion = Boolean(navigator.serviceWorker.controller);
+    let reloading = false;
+
+    function formHasTypedText() {
+        return Array.from(document.querySelectorAll('input, textarea')).some((el) => {
+            if (['button', 'submit', 'checkbox', 'radio', 'hidden'].includes(el.type)) return false;
+            return el.value !== el.defaultValue;
+        });
+    }
+
+    function reloadForNewVersion() {
+        if (reloading) return;
+        if (!formHasTypedText()) { reloading = true; window.location.reload(); return; }
+        // Typing in progress: offer the update instead of losing their text.
+        if (document.getElementById('new-version-bar')) return;
+        const barEl = document.createElement('div');
+        barEl.id = 'new-version-bar';
+        barEl.setAttribute('role', 'status');
+        barEl.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:100001;' +
+            'background:#0056b3;color:#fff;padding:10px 16px;border-radius:10px;font:14px Arial,sans-serif;' +
+            'box-shadow:0 6px 20px rgba(0,0,0,.2);cursor:pointer;max-width:90%;text-align:center;';
+        barEl.textContent = 'A new version is ready. Tap here to update.';
+        barEl.addEventListener('click', () => { reloading = true; window.location.reload(); });
+        document.body.appendChild(barEl);
+    }
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (hadVersion) reloadForNewVersion(); // first-ever install doesn't need a reload
     });
 }
 

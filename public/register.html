@@ -6,7 +6,7 @@
     <title>Register - Sibanyoni Rentals</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
-        body { background-color: #f4f6f9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+        body { background-color: #f4f6f9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; box-sizing: border-box; }
         .card { background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); width: 100%; max-width: 420px; }
         h2 { text-align: center; color: #333; margin-bottom: 0.5rem; }
         p.subtitle { text-align: center; color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; line-height: 1.4; }
@@ -70,15 +70,30 @@
                 </select>
             </div>
 
+            <div class="form-group" id="specialty-group" style="display: none;">
+                <label for="specialty">Specialty (the kind of work you do)</label>
+                <select id="specialty">
+                    <option value="">Select your specialty</option>
+                    <option value="Plumbing">Plumbing</option>
+                    <option value="Electrical">Electrical</option>
+                    <option value="Appliance">Appliance</option>
+                    <option value="Structural">Structural</option>
+                    <option value="Other">Other</option>
+                </select>
+            </div>
+
             <div class="form-group" id="secret-code-group" style="display: none;">
-                <label for="secretCode">Secret Authorization Code</label>
-                <input type="password" id="secretCode" placeholder="Admin Code : 23232 / Technitian Code : 23123">
+                <label for="secretCode" id="secretCodeLabel">Code For Admin 23232</label>
+                <input type="password" id="secretCode" placeholder="Enter the code you were given">
             </div>
 
             <div class="checkbox-group">
                 <input type="checkbox" id="terms" required>
-                <label for="terms">I accept the <a href="terms.html" target="_blank">Terms and Conditions</a></label>
+                <label for="terms">I accept the <a href="terms.html" id="terms-link">Terms and Conditions</a></label>
             </div>
+            <p id="terms-hint" role="alert" style="display:none; color:#b45309; background:#fffbeb; border:1px solid #fcd34d; border-radius:6px; padding:8px 10px; font-size:0.9rem; margin:6px 0 0;">
+                Please open the <b>Terms and Conditions</b> and click <b>I agree</b>.
+            </p>
 
             <button type="submit">Register</button>
         </form>
@@ -89,13 +104,83 @@
     </div>
 
     <script>
+        // The box can only be ticked by reading the Terms and pressing "I agree".
+        let termsAgreed = false;
+        document.getElementById('terms').addEventListener('click', (e) => {
+            if (e.target.checked && !termsAgreed) {
+                e.preventDefault(); // keep it unticked
+                document.getElementById('terms-hint').style.display = 'block';
+            }
+        });
+
+        // Pressing Register without agreeing shows the same note.
+        document.getElementById('terms').addEventListener('invalid', () => {
+            document.getElementById('terms-hint').style.display = 'block';
+        });
+
+        // Show the Terms in a pop-up on this page, so nothing typed in the form is lost.
+        document.getElementById('terms-link').addEventListener('click', async (e) => {
+            e.preventDefault();
+            if (document.getElementById('terms-popup')) return;
+
+            const popup = document.createElement('div');
+            popup.id = 'terms-popup';
+            popup.style.cssText = 'position:fixed;inset:0;z-index:100003;background:rgba(0,0,0,.45);display:flex;' +
+                'align-items:center;justify-content:center;padding:12px;box-sizing:border-box;';
+            popup.innerHTML =
+                '<div role="dialog" aria-modal="true" aria-label="Terms and Conditions" style="background:#fff;border-radius:12px;' +
+                'max-width:560px;width:100%;max-height:85vh;overflow:auto;padding:20px 22px;box-sizing:border-box;' +
+                'font-family:Arial,sans-serif;line-height:1.6;color:#333;box-shadow:0 10px 30px rgba(0,0,0,.25);">' +
+                '<div id="terms-popup-body">Loading...</div>' +
+                '<div style="display:flex;gap:10px;margin-top:16px;">' +
+                '<button type="button" id="terms-agree" style="flex:1;margin:0;">I agree</button>' +
+                '<button type="button" id="terms-close" style="flex:1;margin:0;background:#6b7280;">Close</button>' +
+                '</div></div>';
+            document.body.appendChild(popup);
+
+            const close = () => popup.remove();
+            popup.addEventListener('click', (ev) => { if (ev.target === popup) close(); });
+            document.getElementById('terms-close').addEventListener('click', close);
+            document.getElementById('terms-agree').addEventListener('click', () => {
+                termsAgreed = true;
+                document.getElementById('terms').checked = true;
+                document.getElementById('terms-hint').style.display = 'none';
+                close();
+            });
+
+            try {
+                const html = await fetch('terms.html').then((r) => r.text());
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const content = doc.querySelector('.container');
+                content.querySelectorAll('script, a[href="register.html"]').forEach((el) => el.closest('p') ? el.closest('p').remove() : el.remove());
+                const h1 = content.querySelector('h1');
+                if (h1) { h1.style.cssText = 'color:#0056b3;font-size:1.4rem;margin:0 0 12px;'; }
+                content.querySelectorAll('ul').forEach((ul) => { ul.style.paddingLeft = '22px'; ul.style.margin = '0 0 8px'; });
+                document.getElementById('terms-popup-body').replaceChildren(...content.childNodes);
+            } catch (err) {
+                document.getElementById('terms-popup-body').textContent = 'Could not load the Terms. Please check your connection and try again.';
+            }
+        });
+
         const roleSelect = document.getElementById('role');
         const secretCodeGroup = document.getElementById('secret-code-group');
         const secretCodeInput = document.getElementById('secretCode');
 
         roleSelect.addEventListener('change', () => {
             const selectedRole = roleSelect.value.toLowerCase();
+
+            // Technicians must choose their specialty
+            const specialtyGroup = document.getElementById('specialty-group');
+            const specialtySelect = document.getElementById('specialty');
+            const isTechnician = selectedRole === 'technician';
+            specialtyGroup.style.display = isTechnician ? 'block' : 'none';
+            specialtySelect.required = isTechnician;
+            if (!isTechnician) specialtySelect.value = '';
+
             if (selectedRole === 'admin' || selectedRole === 'technician') {
+                // Show only the code for the chosen account type
+                document.getElementById('secretCodeLabel').textContent =
+                    selectedRole === 'admin' ? 'Code For Admin 23232' : 'Code For Technician 23123';
                 secretCodeGroup.style.display = 'block';
                 secretCodeInput.required = true;
             } else {
@@ -122,6 +207,9 @@
             const payload = { name, email, password, role, agreedToTerms };
             if (role === 'admin' || role === 'technician') {
                 payload.secretCode = secretCode;
+            }
+            if (role === 'technician') {
+                payload.specialty = document.getElementById('specialty').value;
             }
 
             try {

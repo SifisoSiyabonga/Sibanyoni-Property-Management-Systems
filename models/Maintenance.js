@@ -124,7 +124,32 @@ const maintenanceSchema = new mongoose.Schema(
             type: String,
             trim: true,
             default: ''
-        }
+        },
+
+        // ==========================================
+        // TECHNICIAN UPDATES FOR THE TENANT
+        // ==========================================
+
+        // Latest message (shown first on the tenant dashboard)
+        technicianMessage: {
+            type: String,
+            trim: true,
+            default: ''
+        },
+
+        // The ticket's chat between tenant, technician and admin, oldest first
+        updates: [
+            {
+                text: { type: String, required: true, trim: true, maxlength: 1000 },
+                byId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+                byName: { type: String, trim: true, default: '' },
+                // Who wrote it (older messages without this were written by the technician)
+                byRole: { type: String, enum: ['tenant', 'technician', 'admin'], default: 'technician' },
+                // Who can read it: everyone on the ticket, or (admin messages only) just one side
+                audience: { type: String, enum: ['all', 'tenant', 'technician'], default: 'all' },
+                createdAt: { type: Date, default: Date.now }
+            }
+        ]
     },
 
     {

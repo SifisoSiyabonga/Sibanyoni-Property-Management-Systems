@@ -6,7 +6,7 @@
     <title>Login - Sibanyoni Rentals</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
-        body { background-color: #f4f6f9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+        body { background-color: #f4f6f9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; box-sizing: border-box; }
         .card { background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); width: 100%; max-width: 420px; }
         h2 { text-align: center; color: #333; margin-bottom: 0.5rem; }
         p.subtitle { text-align: center; color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; line-height: 1.4; }
@@ -63,6 +63,16 @@
     </div>
 
     <script>
+        // Already logged in on this device? Go straight to the right dashboard.
+        fetch('/api/auth/me', { cache: 'no-store' })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+                const role = data && data.user && data.user.role;
+                const home = { admin: 'admin-dashboard.html', technician: 'technician-dashboard.html', tenant: 'tenant-dashboard.html' }[role];
+                if (home) window.location.replace(home);
+            })
+            .catch(() => {});
+
         document.getElementById('login-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             

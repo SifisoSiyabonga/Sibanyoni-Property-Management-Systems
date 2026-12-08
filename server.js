@@ -9,16 +9,80 @@ const { sendPasswordResetEmail, mailMode } = require('./mailer');
 
 const User = require('./models/User');
 const Maintenance = require('./models/Maintenance');
+const Session = require('./models/Session');
 
 const app = express();
 app.set('trust proxy', 1); // Render sits in front of the app; use the visitor's real address
+app.disable('x-powered-by');
+
+const isObjectId = (value) => mongoose.Types.ObjectId.isValid(String(value || ''));
+const sha256 = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
+
+// Compares two secrets without leaking how many characters matched.
+function sameSecret(a, b) {
+    return crypto.timingSafeEqual(Buffer.from(sha256(a), 'hex'), Buffer.from(sha256(b), 'hex'));
+}
+
+// =====================================================
+// SECURITY HEADERS
+// =====================================================
+
+const CDNS = 'https://cdn.jsdelivr.net https://cdnjs.cloudflare.com';
+const CONTENT_POLICY = [
+    "default-src 'self'",
+    `script-src 'self' 'unsafe-inline' ${CDNS}`,
+    `style-src 'self' 'unsafe-inline' ${CDNS}`,
+    `font-src 'self' data: ${CDNS}`,
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "manifest-src 'self'",
+    "worker-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'"
+].join('; ');
+
+app.use((req, res, next) => {
+    res.set({
+        'Content-Security-Policy': CONTENT_POLICY,
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+        'Cross-Origin-Opener-Policy': 'same-origin'
+    });
+    if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
+    next();
+});
 
 // =====================================================
 // MIDDLEWARE
 // =====================================================
 
-app.use(express.json());
+app.use(express.json({ limit: '20kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// Block requests that change data when they come from another website.
+function sameSiteAddresses(req) {
+    const list = [req.get('host')];
+    for (const fixed of [process.env.APP_URL, process.env.RENDER_EXTERNAL_URL]) {
+        if (fixed) { try { list.push(new URL(fixed).host); } catch (e) { /* ignore */ } }
+    }
+    return list;
+}
+app.use('/api', (req, res, next) => {
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+    const origin = req.get('origin');
+    if (origin) {
+        let host = '';
+        try { host = new URL(origin).host; } catch (e) { /* bad origin */ }
+        if (!sameSiteAddresses(req).includes(host)) {
+            return res.status(403).json({ message: 'Request blocked.' });
+        }
+    }
+    next();
+});
 
 // =====================================================
 // MONGODB CONNECTION
@@ -36,133 +100,290 @@ mongoose
     });
 
 // =====================================================
+// RATE LIMITS (kept in memory)
+// =====================================================
+
+const attemptLog = new Map(); // key -> [timestamps]
+
+function recentAttempts(key, windowMs) {
+    const now = Date.now();
+    const recent = (attemptLog.get(key) || []).filter((t) => now - t < windowMs);
+    attemptLog.set(key, recent);
+    return recent.length;
+}
+function recordAttempt(key) {
+    const list = attemptLog.get(key) || [];
+    list.push(Date.now());
+    attemptLog.set(key, list);
+}
+// Counts this attempt and says whether the limit is passed.
+function tooManyRequests(key, max, windowMs) {
+    recordAttempt(key);
+    return recentAttempts(key, windowMs) > max;
+}
+setInterval(() => {
+    const hour = 60 * 60 * 1000;
+    for (const [key, list] of attemptLog) {
+        const recent = list.filter((t) => Date.now() - t < hour);
+        if (recent.length) attemptLog.set(key, recent); else attemptLog.delete(key);
+    }
+}, 10 * 60 * 1000).unref();
+
+// =====================================================
+// LOGIN SESSIONS
+// After login the browser gets a random code in a cookie that page scripts
+// cannot read (HttpOnly). Every request is checked against it, so the server
+// always knows who is asking, and nobody can pretend to be someone else.
+// =====================================================
+
+const SESSION_COOKIE = 'sid';
+const SESSION_DAYS = 30;
+const sessionCache = new Map(); // tokenHash -> { user, until }
+
+function readCookie(req, name) {
+    const header = req.get('cookie') || '';
+    for (const part of header.split(';')) {
+        const i = part.indexOf('=');
+        if (i > -1 && part.slice(0, i).trim() === name) {
+            try { return decodeURIComponent(part.slice(i + 1).trim()); } catch (e) { return ''; }
+        }
+    }
+    return '';
+}
+
+function setSessionCookie(req, res, token, maxAgeSeconds) {
+    const parts = [
+        `${SESSION_COOKIE}=${token}`,
+        'Path=/',
+        'HttpOnly',
+        'SameSite=Lax',
+        `Max-Age=${maxAgeSeconds}`
+    ];
+    if (req.secure) parts.push('Secure');
+    res.append('Set-Cookie', parts.join('; '));
+}
+
+function publicUser(user) {
+    return {
+        id: user._id.toString(),
+        _id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        specialty: user.specialty
+    };
+}
+
+async function startSession(req, res, user) {
+    const token = crypto.randomBytes(32).toString('hex');
+    await Session.create({
+        tokenHash: sha256(token),
+        user: user._id,
+        expiresAt: new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000)
+    });
+    setSessionCookie(req, res, token, SESSION_DAYS * 24 * 60 * 60);
+}
+
+async function sessionUser(req) {
+    const token = readCookie(req, SESSION_COOKIE);
+    if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
+    const tokenHash = sha256(token);
+
+    const cached = sessionCache.get(tokenHash);
+    if (cached && cached.until > Date.now()) return cached.user;
+
+    const session = await Session.findOne({ tokenHash, expiresAt: { $gt: new Date() } });
+    const user = session && await User.findById(session.user).select('name email role specialty').lean();
+    if (!user) { sessionCache.delete(tokenHash); return null; }
+
+    sessionCache.set(tokenHash, { user, until: Date.now() + 30 * 1000 });
+    return user;
+}
+
+function forgetCachedSessionsOf(userId) {
+    for (const [key, value] of sessionCache) {
+        if (String(value.user._id) === String(userId)) sessionCache.delete(key);
+    }
+}
+
+// Use on a route: requireLogin() for anyone logged in, requireLogin('admin') for admins only, etc.
+function requireLogin(...roles) {
+    return async (req, res, next) => {
+        try {
+            const user = await sessionUser(req);
+            if (!user) {
+                return res.status(401).json({ message: 'Please log in again.' });
+            }
+            if (roles.length && !roles.includes(user.role)) {
+                return res.status(403).json({ message: "You don't have access to this." });
+            }
+            req.user = user;
+            next();
+        } catch (err) {
+            console.error('Session check error:', err);
+            res.status(500).json({ message: 'Something went wrong. Please try again.' });
+        }
+    };
+}
+
+// =====================================================
 // AUTHENTICATION ROUTES
 // =====================================================
+
+// Sign-up codes for staff accounts come from the server's settings (ADMIN_CODE, TECHNICIAN_CODE),
+// never from the website's code, so nobody can read them from the page.
+// Staff sign-up codes: the usual 23232 (admin) and 23123 (technician),
+// unless ADMIN_CODE / TECHNICIAN_CODE are set in the server's settings.
+const STAFF_CODES = {
+    admin: process.env.ADMIN_CODE || '23232',
+    technician: process.env.TECHNICIAN_CODE || '23123'
+};
 
 // REGISTER
 app.post('/api/auth/register', async (req, res) => {
     try {
-        const { name, email, password, role, specialty, secretCode, agreedToTerms } = req.body;
+        const name = String(req.body.name || '').trim();
+        const email = String(req.body.email || '').trim().toLowerCase();
+        const password = String(req.body.password || '');
+        const role = String(req.body.role || '');
+        const specialty = String(req.body.specialty || '').trim();
+        const secretCode = String(req.body.secretCode || '').trim();
+        const agreedToTerms = req.body.agreedToTerms === true || req.body.agreedToTerms === 'true';
 
         if (!name || !email || !password || !role) {
-            return res.status(400).json({
-                message: 'Please provide all required fields.'
-            });
+            return res.status(400).json({ message: 'Please provide all required fields.' });
         }
-
-        // Validate Terms and Conditions Acceptance
+        if (!['tenant', 'technician', 'admin'].includes(role)) {
+            return res.status(400).json({ message: 'Please choose a valid account type.' });
+        }
+        if (name.length > 100) {
+            return res.status(400).json({ message: 'Name is too long.' });
+        }
+        if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ message: 'Please enter a valid email address.' });
+        }
+        if (password.length < 6 || password.length > 200) {
+            return res.status(400).json({ message: 'Your password must be at least 6 characters.' });
+        }
+        if (role === 'technician' && !CATEGORIES.includes(specialty)) {
+            return res.status(400).json({ message: 'Please choose your specialty.' });
+        }
         if (!agreedToTerms) {
-            return res.status(400).json({
-                message: 'You must accept the Terms and Conditions to register.'
-            });
+            return res.status(400).json({ message: 'You must accept the Terms and Conditions to register.' });
         }
 
-        const normalizedEmail = email.trim().toLowerCase();
+        if (tooManyRequests('register:' + req.ip, 20, 60 * 60 * 1000)) {
+            return res.status(429).json({ message: 'Too many sign-ups from this connection. Please try again later.' });
+        }
 
-        // Admin Security Check
-        if (role === 'admin') {
-            if (!secretCode || secretCode !== '23232') {
-                return res.status(403).json({
-                    message: 'Invalid Admin security code.'
-                });
+        // Staff accounts need the right code
+        if (role === 'admin' || role === 'technician') {
+            const label = role === 'admin' ? 'Admin' : 'Technician';
+            if (!STAFF_CODES[role]) {
+                return res.status(403).json({ message: `${label} sign-up is turned off. Please contact the site owner.` });
+            }
+            if (recentAttempts('code:' + req.ip, 60 * 60 * 1000) >= 10) {
+                return res.status(429).json({ message: 'Too many wrong codes. Please try again in an hour.' });
+            }
+            if (!secretCode || !sameSecret(secretCode, STAFF_CODES[role])) {
+                recordAttempt('code:' + req.ip);
+                return res.status(403).json({ message: `Invalid ${label} security code.` });
             }
         }
 
-        // Technician Security Check
-        if (role === 'technician') {
-            if (!secretCode || secretCode !== '23123') {
-                return res.status(403).json({
-                    message: 'Invalid Technician security code.'
-                });
-            }
-        }
-
-        // Check Existing User
-        const existingUser = await User.findOne({ email: normalizedEmail });
+        const existingUser = await User.findOne({ email });
         if (existingUser) {
-            return res.status(400).json({
-                message: 'User already exists with this email address.'
-            });
+            return res.status(400).json({ message: 'User already exists with this email address.' });
         }
 
-        // Hash Password
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(password, salt);
+        const hashedPassword = await bcrypt.hash(password, await bcrypt.genSalt(10));
 
-        // Create User
         const newUser = new User({
-            name: name.trim(),
-            email: normalizedEmail,
+            name,
+            email,
             password: hashedPassword,
             role,
             specialty: role === 'technician' ? specialty : undefined,
-            agreedToTerms: Boolean(agreedToTerms)
+            agreedToTerms
         });
 
         await newUser.save();
+        notifyUsersChanged(newUser.role);
 
-        res.status(201).json({
-            message: 'User registered successfully'
-        });
+        res.status(201).json({ message: 'User registered successfully' });
 
     } catch (err) {
         console.error('Registration error:', err);
-        res.status(500).json({
-            message: 'Server error: ' + err.message
-        });
+        res.status(500).json({ message: 'Something went wrong. Please try again.' });
     }
 });
 
 // LOGIN
 app.post('/api/auth/login', async (req, res) => {
     try {
-        const { email, password } = req.body;
+        const email = String(req.body.email || '').trim().toLowerCase();
+        const password = String(req.body.password || '');
 
         if (!email || !password) {
-            return res.status(400).json({
-                message: 'Email and password are required.'
-            });
+            return res.status(400).json({ message: 'Email and password are required.' });
         }
 
-        const normalizedEmail = email.trim().toLowerCase();
-        const user = await User.findOne({ email: normalizedEmail });
-
-        if (!user) {
-            return res.status(400).json({
-                message: 'User account not found. Please register.'
-            });
+        const fifteenMinutes = 15 * 60 * 1000;
+        if (recentAttempts('login-fail:' + email, fifteenMinutes) >= 8 ||
+            recentAttempts('login-fail-ip:' + req.ip, fifteenMinutes) >= 40) {
+            return res.status(429).json({ message: 'Too many failed logins. Please wait 15 minutes, or reset your password.' });
         }
 
-        // Support for hashed passwords with fallback to plain text if upgrading existing DB records
-        let isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch && user.password === password) {
-            isMatch = true;
+        const user = await User.findOne({ email });
+
+        let isMatch = false;
+        if (user && typeof user.password === 'string') {
+            if (user.password.startsWith('$2')) {
+                isMatch = await bcrypt.compare(password, user.password);
+            } else if (sameSecret(password, user.password)) {
+                // Very old account saved without scrambling: scramble it now.
+                isMatch = true;
+                user.password = await bcrypt.hash(password, await bcrypt.genSalt(10));
+                await user.save({ validateBeforeSave: false });
+            }
         }
 
         if (!isMatch) {
-            return res.status(400).json({
-                message: 'Invalid password'
-            });
+            recordAttempt('login-fail:' + email);
+            recordAttempt('login-fail-ip:' + req.ip);
+            // Same answer for a wrong email or a wrong password, so nobody can test which emails are registered.
+            return res.status(400).json({ message: 'Incorrect email or password.' });
         }
 
-        res.status(200).json({
-            message: 'Login successful',
-            user: {
-                id: user._id.toString(),
-                _id: user._id.toString(),
-                name: user.name,
-                email: user.email,
-                role: user.role,
-                specialty: user.specialty
-            }
-        });
+        await startSession(req, res, user);
+
+        res.status(200).json({ message: 'Login successful', user: publicUser(user) });
 
     } catch (err) {
         console.error('Login error:', err);
-        res.status(500).json({
-            message: 'Server error: ' + err.message
-        });
+        res.status(500).json({ message: 'Something went wrong. Please try again.' });
     }
+});
+
+// WHO AM I (pages use this to check the login is still valid)
+app.get('/api/auth/me', requireLogin(), (req, res) => {
+    res.json({ user: publicUser(req.user) });
+});
+
+// LOGOUT
+app.post('/api/auth/logout', async (req, res) => {
+    try {
+        const token = readCookie(req, SESSION_COOKIE);
+        if (token) {
+            const tokenHash = sha256(token);
+            sessionCache.delete(tokenHash);
+            await Session.deleteOne({ tokenHash });
+        }
+    } catch (err) {
+        console.error('Logout error:', err);
+    }
+    setSessionCookie(req, res, '', 0);
+    res.json({ message: 'Logged out.' });
 });
 
 // =====================================================
@@ -170,7 +391,7 @@ app.post('/api/auth/login', async (req, res) => {
 // =====================================================
 
 const RESET_LINK_MINUTES = 60;
-const hashResetCode = (code) => crypto.createHash('sha256').update(code).digest('hex');
+const hashResetCode = (code) => sha256(code);
 
 // The address put in reset emails. Set APP_URL to fix it; Render provides RENDER_EXTERNAL_URL itself.
 // Falling back to the request's own address is only safe on your own computer.
@@ -178,16 +399,6 @@ function siteAddress(req) {
     const fixed = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL;
     if (fixed) return fixed.replace(/\/+$/, '');
     return `${req.protocol}://${req.get('host')}`;
-}
-
-// Simple limits so the form can't be used to flood someone's inbox.
-const resetRequestLog = new Map(); // key -> [timestamps]
-function tooManyRequests(key, max, windowMs) {
-    const now = Date.now();
-    const recent = (resetRequestLog.get(key) || []).filter((t) => now - t < windowMs);
-    recent.push(now);
-    resetRequestLog.set(key, recent);
-    return recent.length > max;
 }
 
 // STEP 1: email a reset link
@@ -256,7 +467,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
         const code = String(req.body.token || '');
         const password = String(req.body.password || '');
 
-        if (password.length < 6) {
+        if (password.length < 6 || password.length > 200) {
             return res.status(400).json({ message: 'Your new password must be at least 6 characters.' });
         }
 
@@ -273,6 +484,10 @@ app.post('/api/auth/reset-password', async (req, res) => {
         user.resetPasswordExpires = undefined;
         await user.save({ validateBeforeSave: false });
 
+        // Log out every device that was logged in with the old password.
+        await Session.deleteMany({ user: user._id });
+        forgetCachedSessionsOf(user._id);
+
         res.json({ message: 'Password changed! You can now log in with your new password.' });
 
     } catch (err) {
@@ -282,280 +497,407 @@ app.post('/api/auth/reset-password', async (req, res) => {
 });
 
 // =====================================================
+// LIVE UPDATES (Server-Sent Events)
+// Every open dashboard keeps one connection to /api/live.
+// When a ticket changes, the server sends a short signal only to the
+// people involved (its tenant, its technician, and admins), and their
+// dashboards reload. No ticket details travel over this channel.
+// =====================================================
+
+const liveClients = new Set(); // { res, userId, role }
+
+app.get('/api/live', requireLogin(), (req, res) => {
+    res.set({
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+    });
+    res.flushHeaders();
+    res.write('retry: 3000\n\n'); // reconnect after 3 seconds if the connection drops
+    res.write('event: hello\ndata: {}\n\n');
+
+    const client = { res, userId: String(req.user._id), role: req.user.role };
+    liveClients.add(client);
+    req.on('close', () => liveClients.delete(client));
+});
+
+// Keep connections open through proxies (Render closes silent connections)
+setInterval(() => {
+    for (const client of liveClients) client.res.write(': ping\n\n');
+}, 25000).unref();
+
+function notifyUsersChanged(role) {
+    const payload = JSON.stringify({ role: role || null, at: Date.now() });
+    for (const client of liveClients) {
+        if (client.role === 'admin') client.res.write(`event: users\ndata: ${payload}\n\n`);
+    }
+}
+
+// ticket: the ticket after the change. alsoTell: other user ids to signal (e.g. a technician who was taken off it).
+function notifyTicketsChanged(ticket, kind, alsoTell = []) {
+    if (!ticket) return;
+    const people = new Set([...ticketTenantIds(ticket), ...ticketTechnicianIds(ticket), ...alsoTell.map(String)]);
+    const payload = JSON.stringify({ ticketId: String(ticket._id), kind, at: Date.now() });
+    for (const client of liveClients) {
+        if (client.role === 'admin' || people.has(client.userId)) {
+            client.res.write(`event: tickets\ndata: ${payload}\n\n`);
+        }
+    }
+}
+
+// =====================================================
+// TICKET ACCESS RULES
+// Tenants: only their own tickets. Technicians: only tickets assigned to them.
+// Admins: everything.
+// =====================================================
+
+const TECH_FIELDS = ['assignedTo', 'assignedTechnicianId', 'technicianId', 'technician'];
+const idOf = (value) => (value && value._id ? String(value._id) : value ? String(value) : '');
+
+function ticketTenantIds(ticket) {
+    return [idOf(ticket.userId), idOf(ticket.tenantId)].filter(Boolean);
+}
+function ticketTechnicianIds(ticket) {
+    return [...new Set(TECH_FIELDS.map((f) => idOf(ticket[f])).filter(Boolean))];
+}
+function canAccessTicket(ticket, user) {
+    const me = String(user._id);
+    if (user.role === 'admin') return true;
+    if (user.role === 'technician') return ticketTechnicianIds(ticket).includes(me);
+    return ticketTenantIds(ticket).includes(me);
+}
+function assignedToFilter(userId) {
+    return { $or: TECH_FIELDS.map((f) => ({ [f]: userId })) };
+}
+
+// What each person may see of a ticket's chat: admins see everything;
+// tenants and technicians don't see the admin's private notes to the other side.
+function shapeTicket(ticket, user) {
+    const t = typeof ticket.toObject === 'function' ? ticket.toObject() : { ...ticket };
+    const updates = Array.isArray(t.updates) ? t.updates : [];
+    t.updates = user.role === 'admin'
+        ? updates
+        : updates.filter((m) => !m.audience || m.audience === 'all' || m.audience === user.role);
+    if (user.role !== 'admin') delete t.tenantEmail;
+    return t;
+}
+
+const TECH_POPULATE = 'name role specialty';
+
+async function findTicketFor(req, res) {
+    if (!isObjectId(req.params.id)) {
+        res.status(400).json({ message: 'Invalid ticket.' });
+        return null;
+    }
+    const ticket = await Maintenance.findById(req.params.id);
+    if (!ticket || !canAccessTicket(ticket, req.user)) {
+        res.status(404).json({ message: 'Ticket not found.' });
+        return null;
+    }
+    return ticket;
+}
+
+// =====================================================
 // MAINTENANCE / TICKET ROUTES
 // =====================================================
 
-// CREATE MAINTENANCE TICKET
-app.post(['/api/tickets', '/api/maintenance'], async (req, res) => {
-    try {
-        const { userId, roomNo, title, category, priority, description } = req.body;
+const CATEGORIES = ['Plumbing', 'Electrical', 'Appliance', 'Structural', 'Other'];
+const PRIORITIES = ['Low', 'Medium', 'High', 'Emergency'];
+const STATUSES = ['Pending', 'In Progress', 'Resolved', 'Cancelled'];
 
-        if (!userId) {
-            return res.status(400).json({ message: 'User ID is required.' });
-        }
-        if (!roomNo || !roomNo.trim()) {
-            return res.status(400).json({ message: 'Room No is required.' });
-        }
-        if (!title || !title.trim()) {
-            return res.status(400).json({ message: 'Issue title is required.' });
-        }
-        if (!description || !description.trim()) {
-            return res.status(400).json({ message: 'Description is required.' });
+// CREATE MAINTENANCE TICKET (the ticket always belongs to whoever is logged in)
+app.post(['/api/tickets', '/api/maintenance'], requireLogin('tenant', 'admin'), async (req, res) => {
+    try {
+        const roomNo = String(req.body.roomNo || '').trim();
+        const title = String(req.body.title || '').trim();
+        const description = String(req.body.description || '').trim();
+        const category = CATEGORIES.includes(req.body.category) ? req.body.category : 'Other';
+        const priority = PRIORITIES.includes(req.body.priority) ? req.body.priority : 'Medium';
+
+        if (!roomNo) return res.status(400).json({ message: 'Room No is required.' });
+        if (!title) return res.status(400).json({ message: 'Issue title is required.' });
+        if (!description) return res.status(400).json({ message: 'Description is required.' });
+        if (roomNo.length > 20 || title.length > 150 || description.length > 3000) {
+            return res.status(400).json({ message: 'Some details are too long. Please shorten them.' });
         }
 
         const newTicket = new Maintenance({
-            userId,
-            roomNo: roomNo.trim(),
-            title: title.trim(),
-            category: category || 'Other',
-            priority: priority || 'Medium',
-            description: description.trim(),
+            userId: req.user._id,
+            tenantName: req.user.name,
+            tenantEmail: req.user.email,
+            roomNo,
+            title,
+            category,
+            priority,
+            description,
             status: 'Pending'
         });
 
         await newTicket.save();
-
-        console.log('New maintenance ticket created:', newTicket._id.toString());
-        console.log('Room No:', newTicket.roomNo);
+        notifyTicketsChanged(newTicket, 'created');
 
         res.status(201).json({
             message: 'Ticket created successfully',
-            ticket: newTicket
+            ticket: shapeTicket(newTicket, req.user)
         });
 
     } catch (err) {
         console.error('Create ticket error:', err);
-        res.status(500).json({
-            message: 'Error creating ticket: ' + err.message
-        });
+        res.status(500).json({ message: 'Could not create the ticket. Please try again.' });
     }
 });
 
-// GET ALL TICKETS
-app.get(['/api/tickets', '/api/maintenance'], async (req, res) => {
+// GET TICKETS (each person only gets the tickets they're allowed to see)
+app.get(['/api/tickets', '/api/maintenance'], requireLogin(), async (req, res) => {
     try {
-        const { assignedTo } = req.query;
-        let filter = {};
-
-        if (assignedTo) {
-            filter = {
-                $or: [
-                    { assignedTo },
-                    { assignedTechnicianId: assignedTo },
-                    { technicianId: assignedTo },
-                    { technician: assignedTo }
-                ]
-            };
+        let filter;
+        if (req.user.role === 'admin') {
+            const assignedTo = String(req.query.assignedTo || '');
+            filter = assignedTo && isObjectId(assignedTo) ? assignedToFilter(assignedTo) : {};
+        } else if (req.user.role === 'technician') {
+            filter = assignedToFilter(req.user._id);
+        } else {
+            filter = { $or: [{ userId: req.user._id }, { tenantId: req.user._id }] };
         }
 
         const tickets = await Maintenance.find(filter)
-            .populate('assignedTo', 'name email role specialty')
-            .populate('assignedTechnicianId', 'name email role specialty')
+            .populate('assignedTo', TECH_POPULATE)
+            .populate('assignedTechnicianId', TECH_POPULATE)
             .sort({ createdAt: -1 });
 
-        res.json(tickets);
+        res.json(tickets.map((t) => shapeTicket(t, req.user)));
 
     } catch (err) {
         console.error('Fetch tickets error:', err);
-        res.status(500).json({
-            message: 'Error fetching tickets: ' + err.message
-        });
+        res.status(500).json({ message: 'Could not load tickets. Please try again.' });
     }
 });
 
-// GET TECHNICIAN'S ASSIGNED TASKS
+// GET TECHNICIAN'S ASSIGNED TASKS (technicians always get their own)
 app.get(
     ['/api/maintenance/assigned/:technicianId', '/api/tickets/assigned/:technicianId'],
+    requireLogin('technician', 'admin'),
     async (req, res) => {
         try {
-            const { technicianId } = req.params;
+            const technicianId = req.user.role === 'technician' ? req.user._id : req.params.technicianId;
+            if (!isObjectId(technicianId)) {
+                return res.status(400).json({ message: 'Invalid technician.' });
+            }
 
-            console.log('Looking for tasks assigned to technician:', technicianId);
+            const tickets = await Maintenance.find(assignedToFilter(technicianId))
+                .populate('assignedTo', TECH_POPULATE)
+                .sort({ createdAt: -1 });
 
-            const tickets = await Maintenance.find({
-                $or: [
-                    { assignedTo: technicianId },
-                    { assignedTechnicianId: technicianId },
-                    { technicianId: technicianId },
-                    { technician: technicianId }
-                ]
-            })
-            .populate('assignedTo', 'name email role specialty')
-            .sort({ createdAt: -1 });
-
-            console.log('Assigned tickets found:', tickets.length);
-            tickets.forEach((ticket) => {
-                console.log(`Ticket ${ticket._id}: Room ${ticket.roomNo || 'N/A'}`);
-            });
-
-            res.json(tickets);
+            res.json(tickets.map((t) => shapeTicket(t, req.user)));
 
         } catch (err) {
             console.error('Assigned tickets error:', err);
-            res.status(500).json({
-                message: 'Error fetching assigned tickets: ' + err.message
-            });
+            res.status(500).json({ message: 'Could not load your tasks. Please try again.' });
         }
     }
 );
 
-// GET ALL TECHNICIANS
-app.get('/api/technicians', async (req, res) => {
+// GET ALL TECHNICIANS (admins only)
+app.get('/api/technicians', requireLogin('admin'), async (req, res) => {
     try {
-        const technicians = await User.find({ role: 'technician' }).select('-password');
+        const technicians = await User.find({ role: 'technician' }).select('name email role specialty');
         res.json(technicians);
     } catch (err) {
         console.error('Technician fetch error:', err);
-        res.status(500).json({
-            message: 'Error fetching technicians: ' + err.message
-        });
+        res.status(500).json({ message: 'Could not load technicians.' });
     }
 });
 
-// ASSIGN TECHNICIAN
+// Puts a technician on a ticket (or takes them off with null). Returns the ids of anyone taken off.
+async function setTechnician(ticket, technicianId) {
+    const before = ticketTechnicianIds(ticket);
+    if (!technicianId) {
+        TECH_FIELDS.forEach((f) => { ticket[f] = null; });
+        ticket.technicianName = '';
+        return before;
+    }
+    const technician = await User.findOne({ _id: technicianId, role: 'technician' });
+    if (!technician) return null;
+    TECH_FIELDS.forEach((f) => { ticket[f] = technician._id; });
+    ticket.technicianName = technician.name;
+    return before.filter((id) => id !== String(technician._id));
+}
+
+// ASSIGN TECHNICIAN (admins only)
 app.put(
-    ['/api/maintenance/assign/:ticketId', '/api/tickets/assign/:ticketId'],
+    ['/api/maintenance/assign/:id', '/api/tickets/assign/:id'],
+    requireLogin('admin'),
     async (req, res) => {
         try {
-            const { ticketId } = req.params;
-            const { technicianId } = req.body;
-
-            if (!technicianId) {
+            const technicianId = req.body.technicianId ? String(req.body.technicianId) : '';
+            if (!technicianId || !isObjectId(technicianId)) {
                 return res.status(400).json({ message: 'Technician ID is required.' });
             }
 
-            const technician = await User.findOne({ _id: technicianId, role: 'technician' });
-            if (!technician) {
-                return res.status(404).json({ message: 'Technician not found.' });
-            }
+            const ticket = await findTicketFor(req, res);
+            if (!ticket) return;
 
-            console.log('Assigning technician:', technician._id.toString(), technician.name);
+            const removed = await setTechnician(ticket, technicianId);
+            if (!removed) return res.status(404).json({ message: 'Technician not found.' });
+            ticket.status = 'In Progress';
+            await ticket.save();
+            await ticket.populate('assignedTo', TECH_POPULATE);
 
-            const existingTicket = await Maintenance.findById(ticketId);
-            if (!existingTicket) {
-                return res.status(404).json({ message: 'Ticket not found.' });
-            }
-
-            const updatedTicket = await Maintenance.findByIdAndUpdate(
-                ticketId,
-                {
-                    assignedTo: technician._id,
-                    assignedTechnicianId: technician._id,
-                    technicianId: technician._id,
-                    technician: technician._id,
-                    technicianName: technician.name,
-                    status: 'In Progress'
-                },
-                { new: true, runValidators: true }
-            ).populate('assignedTo', 'name email role specialty');
+            notifyTicketsChanged(ticket, 'assigned', removed);
 
             res.status(200).json({
                 message: 'Technician assigned successfully.',
-                ticket: updatedTicket
+                ticket: shapeTicket(ticket, req.user)
             });
 
         } catch (err) {
             console.error('Assign technician error:', err);
-            res.status(500).json({
-                message: 'Error assigning technician: ' + err.message
-            });
+            res.status(500).json({ message: 'Could not assign the technician. Please try again.' });
         }
     }
 );
 
-// UPDATE TICKET / MAINTENANCE
-app.put(['/api/tickets/:id', '/api/maintenance/:id'], async (req, res) => {
-    try {
-        const { id } = req.params;
-        const updateData = { ...req.body };
-
-        // Protect Room Number
-        if (updateData.roomNo !== undefined) {
-            updateData.roomNo = String(updateData.roomNo).trim();
-        }
-
-        // Technician ID Assignment
-        const techIdToSearch = updateData.technicianId || updateData.assignedTo;
-        if (techIdToSearch) {
-            const technician = await User.findOne({ _id: techIdToSearch, role: 'technician' });
-            if (technician) {
-                updateData.assignedTo = technician._id;
-                updateData.assignedTechnicianId = technician._id;
-                updateData.technicianId = technician._id;
-                updateData.technician = technician._id;
-                updateData.technicianName = technician.name;
-            } else if (updateData.technicianId) {
-                return res.status(404).json({ message: 'Technician not found.' });
-            }
-        }
-
-        const updatedTicket = await Maintenance.findByIdAndUpdate(
-            id,
-            updateData,
-            { new: true, runValidators: true }
-        );
-
-        if (!updatedTicket) {
-            return res.status(404).json({ message: 'Ticket not found.' });
-        }
-
-        res.json(updatedTicket);
-
-    } catch (err) {
-        console.error('Update ticket error:', err);
-        res.status(500).json({
-            message: 'Error updating ticket: ' + err.message
-        });
-    }
-});
-
-// UPDATE STATUS
-app.put(
-    ['/api/maintenance/update-status/:id', '/api/tickets/update-status/:id'],
+// SEND A CHAT MESSAGE ON A TICKET
+// Tenant (own ticket), assigned technician, or admin. Admins can also send to one side only.
+app.post(
+    ['/api/tickets/:id/messages', '/api/maintenance/:id/messages', '/api/tickets/:id/updates', '/api/maintenance/:id/updates'],
+    requireLogin(),
     async (req, res) => {
         try {
-            const { status } = req.body;
-            const allowedStatuses = ['Pending', 'In Progress', 'Resolved', 'Cancelled'];
+            const text = String(req.body.text || '').trim();
+            if (!text) {
+                return res.status(400).json({ message: 'Please write a message first.' });
+            }
+            if (text.length > 1000) {
+                return res.status(400).json({ message: 'Messages can be at most 1000 characters.' });
+            }
+            if (tooManyRequests('msg:' + req.user._id, 30, 60 * 1000)) {
+                return res.status(429).json({ message: "You're sending messages too quickly. Please wait a moment." });
+            }
 
-            if (!allowedStatuses.includes(status)) {
+            const ticket = await findTicketFor(req, res);
+            if (!ticket) return;
+
+            let audience = 'all';
+            if (req.user.role === 'admin' && ['tenant', 'technician'].includes(req.body.audience)) {
+                audience = req.body.audience;
+            }
+
+            const message = {
+                text,
+                byId: req.user._id,
+                byName: req.user.name,
+                byRole: req.user.role,
+                audience,
+                createdAt: new Date()
+            };
+
+            const change = { $push: { updates: message } };
+            if (req.user.role === 'technician') change.$set = { technicianMessage: text };
+
+            const updatedTicket = await Maintenance.findByIdAndUpdate(ticket._id, change, { returnDocument: 'after' });
+
+            notifyTicketsChanged(updatedTicket, 'message');
+
+            res.status(201).json({ message: 'Message sent.', ticket: shapeTicket(updatedTicket, req.user) });
+
+        } catch (err) {
+            console.error('Chat message error:', err);
+            res.status(500).json({ message: 'Could not send the message. Please try again.' });
+        }
+    }
+);
+
+// UPDATE STATUS (admin, or the technician assigned to the ticket)
+app.put(
+    ['/api/maintenance/update-status/:id', '/api/tickets/update-status/:id'],
+    requireLogin('admin', 'technician'),
+    async (req, res) => {
+        try {
+            const status = String(req.body.status || '');
+            if (!STATUSES.includes(status)) {
                 return res.status(400).json({ message: 'Invalid status.' });
             }
 
-            const updatedTicket = await Maintenance.findByIdAndUpdate(
-                req.params.id,
-                { status },
-                { new: true, runValidators: true }
-            );
+            const ticket = await findTicketFor(req, res);
+            if (!ticket) return;
 
-            if (!updatedTicket) {
-                return res.status(404).json({ message: 'Ticket not found.' });
-            }
+            ticket.status = status;
+            await ticket.save();
 
-            console.log('Ticket status updated:', updatedTicket._id.toString());
-            res.json(updatedTicket);
+            notifyTicketsChanged(ticket, 'status');
+            res.json(shapeTicket(ticket, req.user));
 
         } catch (err) {
             console.error('Status update error:', err);
-            res.status(500).json({
-                message: 'Error updating ticket status: ' + err.message
-            });
+            res.status(500).json({ message: 'Could not update the status. Please try again.' });
         }
     }
 );
+
+// UPDATE TICKET (admins only; only these fields can be changed)
+app.put(['/api/tickets/:id', '/api/maintenance/:id'], requireLogin('admin'), async (req, res) => {
+    try {
+        const ticket = await findTicketFor(req, res);
+        if (!ticket) return;
+
+        const body = req.body || {};
+        let removed = [];
+
+        if (body.status !== undefined) {
+            if (!STATUSES.includes(body.status)) return res.status(400).json({ message: 'Invalid status.' });
+            ticket.status = body.status;
+        }
+        if (body.priority !== undefined) {
+            if (!PRIORITIES.includes(body.priority)) return res.status(400).json({ message: 'Invalid priority.' });
+            ticket.priority = body.priority;
+        }
+        if (body.category !== undefined) {
+            if (!CATEGORIES.includes(body.category)) return res.status(400).json({ message: 'Invalid category.' });
+            ticket.category = body.category;
+        }
+
+        const techKeys = ['technicianId', 'assignedTechnicianId', 'assignedTo'];
+        if (techKeys.some((k) => k in body)) {
+            const wanted = techKeys.map((k) => body[k]).find((v) => v) || null;
+            if (wanted && !isObjectId(wanted)) return res.status(400).json({ message: 'Invalid technician.' });
+            removed = await setTechnician(ticket, wanted ? String(wanted) : null);
+            if (!removed) return res.status(404).json({ message: 'Technician not found.' });
+        }
+
+        await ticket.save();
+        await ticket.populate('assignedTo', TECH_POPULATE);
+
+        notifyTicketsChanged(ticket, 'updated', removed);
+        res.json(shapeTicket(ticket, req.user));
+
+    } catch (err) {
+        console.error('Update ticket error:', err);
+        res.status(500).json({ message: 'Could not update the ticket. Please try again.' });
+    }
+});
 
 // =====================================================
 // FRONTEND ROUTING
 // =====================================================
 
-app.get('/*splat', (req, res) => {
-    // Defaults to login.html if no specific file is requested in the URL
-    const requestedFile = req.params.splat || 'login.html';
+// Unknown API address
+app.use('/api', (req, res) => {
+    res.status(404).json({ message: 'Not found.' });
+});
 
-    res.sendFile(path.join(__dirname, 'public', requestedFile), (err) => {
-        if (err) {
-            res.sendFile(path.join(__dirname, 'public', 'login.html'));
-        }
-    });
+// Any other unknown page goes to the login page
+app.use((req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(404).end();
+    res.sendFile(path.join(__dirname, 'public', 'login.html'));
+});
+
+// Errors (bad JSON, too-large requests...): short message, no internal details
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+    const status = err.status || err.statusCode || 500;
+    if (status >= 500) console.error('Unexpected error:', err);
+    res.status(status).json({ message: status === 413 ? 'That request is too large.' : status < 500 ? 'Bad request.' : 'Something went wrong.' });
 });
 
 // =====================================================

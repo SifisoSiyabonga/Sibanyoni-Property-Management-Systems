@@ -373,6 +373,10 @@
     <meta name="apple-mobile-web-app-title" content="Sibanyoni">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <script src="/pwa.js" defer></script>
+    <script src="/auth.js" data-roles="technician"></script>
+    <script src="/live.js"></script>
+    <script src="/chat.js"></script>
+    <script src="/mobile-tables.js" defer></script>
 </head>
 
 <body>
@@ -589,6 +593,10 @@
                             Update
                         </th>
 
+                        <th>
+                            Messages
+                        </th>
+
                     </tr>
 
                 </thead>
@@ -599,7 +607,7 @@
                     <tr>
 
                         <td
-                            colspan="7"
+                            colspan="8"
                             class="loading-message"
                         >
                             Loading assigned tasks...
@@ -711,15 +719,7 @@
 
     function logout() {
 
-        localStorage.removeItem('user');
-
-        localStorage.removeItem(
-            'currentUser'
-        );
-
-        window.location.replace(
-            'login.html'
-        );
+        Auth.logout();
 
     }
 
@@ -771,7 +771,7 @@
                 <tr>
 
                     <td
-                        colspan="7"
+                        colspan="8"
                         class="error-message"
                     >
 
@@ -801,12 +801,14 @@
             );
 
 
+        // Only show the spinner the first time; live reloads happen quietly.
+        if (!tbody.querySelector('.chat-box')) {
         tbody.innerHTML = `
 
             <tr>
 
                 <td
-                    colspan="7"
+                    colspan="8"
                     class="loading-message"
                 >
 
@@ -821,6 +823,7 @@
             </tr>
 
         `;
+        }
 
 
         try {
@@ -871,7 +874,7 @@
                     <tr>
 
                         <td
-                            colspan="7"
+                            colspan="8"
                             class="empty-message"
                         >
 
@@ -898,12 +901,18 @@
             }
 
 
+            // Keep anything the technician is still typing while the list redraws.
+            technicianTasks = tasks;
+            Chat.beforeRender();
+
             tbody.innerHTML =
                 tasks
                     .map(
                         task => createTaskRow(task)
                     )
                     .join('');
+
+            Chat.afterRender();
 
 
         } catch (error) {
@@ -919,7 +928,7 @@
                 <tr>
 
                     <td
-                        colspan="7"
+                        colspan="8"
                         class="error-message"
                     >
 
@@ -1224,6 +1233,10 @@
 
                 </td>
 
+                <td class="chat-cell">
+                    ${Chat.block(task)}
+                </td>
+
             </tr>
 
         `;
@@ -1335,7 +1348,14 @@
     // START
     // =====================================================
 
+    let technicianTasks = [];
+    Chat.setReload(() => loadAssignedTasks());
+    Chat.setTicketSource((id) => technicianTasks.find((t) => String(t._id || t.id) === String(id)));
+
     loadAssignedTasks();
+
+    // Live: reload the list the moment a ticket changes (new assignment, status, message)
+    if (window.Live) Live.onTicketsChanged(() => loadAssignedTasks());
 
 </script>
 
