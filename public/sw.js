@@ -2,7 +2,7 @@
 // Pages: always try the network first so people see the latest version; fall back to a saved copy, then to offline.html.
 // API calls (/api/...) are never cached: account and ticket data always comes live from the server.
 
-const CACHE = 'sibanyoni-v13'; // change this whenever site files change, so phones fetch fresh copies
+const CACHE = 'sibanyoni-v14'; // change this whenever site files change, so phones fetch fresh copies
 const PRECACHE = [
     '/offline.html',
     '/login.html',

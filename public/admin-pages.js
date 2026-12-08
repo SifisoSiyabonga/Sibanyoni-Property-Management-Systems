@@ -177,6 +177,48 @@ window.AdminPages = (function () {
 
     // ---------------- Technicians page ----------------
 
+    const SPECIALTIES = ['Plumbing', 'Electrical', 'Appliance', 'Structural', 'Other'];
+    const specialtyNote = {}; // technician id -> 'Saving...' / 'Saved ✓' / error
+
+    function specialtySelect(r) {
+        const current = r.tech.specialty || '';
+        const known = SPECIALTIES.includes(current);
+        const note = specialtyNote[r.id] || '';
+        return `<select class="form-select form-select-sm d-inline-block w-auto" data-specialty-for="${esc(r.id)}" aria-label="Specialty of ${esc(r.tech.name || 'technician')}">` +
+            (known ? '' : `<option value="" selected>${current ? esc(current) : 'Choose...'}</option>`) +
+            SPECIALTIES.map((s) => `<option value="${s}"${s === current ? ' selected' : ''}>${s}</option>`).join('') +
+            `</select>` +
+            (note ? ` <span class="small ${note.startsWith('Saved') ? 'text-success' : note.startsWith('Saving') ? 'text-muted' : 'text-danger'}">${esc(note)}</span>` : '');
+    }
+
+    async function saveSpecialty(id, specialty) {
+        specialtyNote[id] = 'Saving...';
+        renderTechnicians();
+        try {
+            const res = await fetch(`/api/technicians/${encodeURIComponent(id)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ specialty })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.message || 'Could not save.');
+            const tech = technicians().find((t) => String(t._id || t.id) === id);
+            if (tech) tech.specialty = data.specialty;
+            specialtyNote[id] = 'Saved ✓';
+            setTimeout(() => { if (specialtyNote[id] === 'Saved ✓') { delete specialtyNote[id]; renderTechnicians(); } }, 3000);
+            // The assign dropdowns on the Tickets page show the specialty too
+            if (typeof applyFilters === 'function') applyFilters();
+        } catch (err) {
+            specialtyNote[id] = err.message || 'Could not save.';
+        }
+        renderTechnicians();
+    }
+
+    document.addEventListener('change', (e) => {
+        const sel = e.target.closest('[data-specialty-for]');
+        if (sel && sel.value) saveSpecialty(sel.dataset.specialtyFor, sel.value);
+    });
+
     function renderTechnicians() {
         const body = document.getElementById('techniciansTableBody');
         if (!body) return;
@@ -199,7 +241,7 @@ window.AdminPages = (function () {
             const expanded = openTechs.has(r.id);
             let html = `<tr role="button" data-tech-row="${esc(r.id)}" title="Show their jobs">` +
                 `<td><i class="fas fa-chevron-${expanded ? 'down' : 'right'} text-muted me-2 small"></i><b>${esc(r.tech.name || 'Technician')}</b></td>` +
-                `<td>${esc(r.tech.specialty || '—')}</td>` +
+                `<td>${specialtySelect(r)}</td>` +
                 `<td class="small">${esc(r.tech.email || '')}</td>` +
                 `<td class="text-center">${busy}</td>` +
                 `<td class="text-center">${r.done.length}</td></tr>`;
@@ -233,7 +275,7 @@ window.AdminPages = (function () {
         if (goChat && window.Chat) { Chat.openModal(goChat.dataset.goChat); return; }
 
         const techRow = e.target.closest('[data-tech-row]');
-        if (techRow) {
+        if (techRow && !e.target.closest('select')) {
             const id = techRow.dataset.techRow;
             if (openTechs.has(id)) openTechs.delete(id); else openTechs.add(id);
             renderTechnicians();

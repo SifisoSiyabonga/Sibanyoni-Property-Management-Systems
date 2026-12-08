@@ -709,6 +709,33 @@ app.get('/api/technicians', requireLogin('admin'), async (req, res) => {
     }
 });
 
+// SET A TECHNICIAN'S SPECIALTY (admins only)
+app.put('/api/technicians/:id', requireLogin('admin'), async (req, res) => {
+    try {
+        const specialty = String(req.body.specialty || '');
+        if (!isObjectId(req.params.id)) {
+            return res.status(400).json({ message: 'Invalid technician.' });
+        }
+        if (!CATEGORIES.includes(specialty)) {
+            return res.status(400).json({ message: 'Please choose a valid specialty.' });
+        }
+        const technician = await User.findOneAndUpdate(
+            { _id: req.params.id, role: 'technician' },
+            { $set: { specialty } },
+            { returnDocument: 'after' }
+        ).select('name email role specialty');
+        if (!technician) {
+            return res.status(404).json({ message: 'Technician not found.' });
+        }
+        forgetCachedSessionsOf(technician._id);
+        notifyUsersChanged('technician');
+        res.json(technician);
+    } catch (err) {
+        console.error('Set specialty error:', err);
+        res.status(500).json({ message: 'Could not save the specialty. Please try again.' });
+    }
+});
+
 // Puts a technician on a ticket (or takes them off with null). Returns the ids of anyone taken off.
 async function setTechnician(ticket, technicianId) {
     const before = ticketTechnicianIds(ticket);
